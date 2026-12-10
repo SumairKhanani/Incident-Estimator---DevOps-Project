@@ -130,6 +130,9 @@ def performance_report(joined: pd.DataFrame, model: IncidentModel, interval_s: f
         "alert_precision": tp / (tp + fp) if tp + fp else float("nan"),
         "alert_recall": tp / int(y.sum()),
         "alert_false_positive_rate": fp / int((~y).sum()),
+        # business view: was each incident warned before users were affected, how early, at what false-alarm cost
+        "n_warned": int(ev["n_warned"]), "incident_recall": ev["incident_recall"],
+        "median_lead_s": ev["median_lead_s"], "false_alarms_per_machine_hour": ev["false_alarms_per_machine_day"] / 24,
     }
 
 

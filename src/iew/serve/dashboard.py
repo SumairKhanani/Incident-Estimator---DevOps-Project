@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
 DEFAULT_MONITOR_REPORT = "logs/monitor.json"
 DEFAULT_AUTOPILOT_LOG = "logs/autopilot.jsonl"
+
+
+def _finite(v):
+    """JSON responses cannot carry NaN/inf; the page shows None as n/a."""
+    if isinstance(v, dict):
+        return {k: _finite(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_finite(x) for x in v]
+    return None if isinstance(v, float) and not math.isfinite(v) else v
 
 
 def monitor_summary(path: str | None = None) -> dict:
@@ -23,7 +33,7 @@ def monitor_summary(path: str | None = None) -> dict:
     metrics = drift.get("metrics", {})
     worst = sorted(((n, m.get("psi", 0.0)) for n, m in metrics.items() if n in drift.get("drifted_metrics", [])),
                    key=lambda kv: -kv[1])[:5]
-    return {
+    return _finite({
         "available": True,
         "created_utc": rep.get("created_utc"),
         "model": rep.get("model", {}).get("name"),
@@ -37,7 +47,11 @@ def monitor_summary(path: str | None = None) -> dict:
         "reference_pr_auc": rep.get("reference_pr_auc"),
         "retrain_recommended": dec.get("retrain_recommended"),
         "reasons": dec.get("reasons", []),
-    }
+        "accuracy": None if perf.get("insufficient_data") else {
+            k: perf.get(k) for k in ("alert_precision", "alert_recall", "alert_false_positive_rate", "roc_auc", "positive_rate")},
+        "business": None if perf.get("insufficient_data") else {
+            k: perf.get(k) for k in ("n_incidents", "n_warned", "incident_recall", "median_lead_s", "false_alarms_per_machine_hour")},
+    })
 
 
 
@@ -91,8 +105,8 @@ svg.i{width:1em;height:1em;vertical-align:-.15em;fill:none;stroke:currentColor;s
 main{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;padding:14px 22px 20px}
 .card{background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:12px;padding:14px 16px;min-width:0}
 .card>h2{font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--text-secondary);margin:0 0 10px;font-weight:600}
-.c4{grid-column:span 4}.c5{grid-column:span 5}.c7{grid-column:span 7}.c8{grid-column:span 8}.c12{grid-column:span 12}
-@media (max-width:1100px){.c4,.c5,.c7,.c8{grid-column:span 12}}
+.c4{grid-column:span 4}.c5{grid-column:span 5}.c6{grid-column:span 6}.c7{grid-column:span 7}.c8{grid-column:span 8}.c12{grid-column:span 12}
+@media (max-width:1100px){.c4,.c5,.c6,.c7,.c8{grid-column:span 12}}
 #gauge{width:100%;max-width:300px;display:block;margin:0 auto}
 .g-track{fill:none;stroke:var(--track);stroke-width:16}.g-fg{fill:none;stroke-width:16;transition:stroke-dasharray .4s,stroke .3s}
 #gVal{font:700 34px var(--mono);fill:var(--text-primary);text-anchor:middle}#gVal.na{fill:var(--text-muted)}
@@ -107,7 +121,7 @@ main{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;padding:14px 22p
 .tile.breach{border:1.5px solid var(--state-breach);background:var(--state-breach-fill)}
 .tile .l{color:var(--text-secondary);font-size:12px;display:flex;justify-content:space-between;gap:6px}
 .tile .v{font:700 24px var(--mono);margin:3px 0 1px}.tile .v small{font:500 12px var(--sans);color:var(--text-secondary);margin-left:4px}
-.tile .n{font-size:11.5px;color:var(--text-secondary)}
+.tile .n{font-size:11.5px;color:var(--text-secondary)}.tile.good .v{color:var(--state-normal)}.tile.warn .v{color:var(--state-warning)}.tile.muted .v{color:var(--text-muted);font-size:18px}
 canvas{display:block;width:100%}.tile canvas{height:30px;margin-top:5px}
 .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
 .m{background:var(--bg-inset);border:1px solid var(--border-subtle);border-radius:10px;padding:12px;cursor:pointer;text-align:left;color:inherit;font:inherit;width:100%}
@@ -202,6 +216,8 @@ footer{color:var(--text-muted);font-size:12px;padding:0 22px 24px}
   <div class="cwrap"><canvas id="chRisk" aria-label="Warning level over recent readings"></canvas><div class="tip" id="tip"></div></div>
   <div class="legend"><span><i style="background:#06B6D4"></i>Warning level</span><span><i style="background:#94A3B8"></i>Alert line (50)</span><span><i style="background:#F97316;height:10px;opacity:.5"></i>Above the alert line</span></div>
  </section>
+ <section class="card c6" aria-labelledby="h-s"><h2 id="h-s">Service health · prediction API</h2><div class="tiles" id="service"></div></section>
+ <section class="card c6" aria-labelledby="h-b"><h2 id="h-b">Business impact</h2><div class="tiles" id="business"></div></section>
  <section class="card c7 ml" aria-labelledby="h-r"><h2 id="h-r">Is the early-warning model still reliable?</h2><div id="monitor"></div></section>
  <section class="card c5" aria-labelledby="h-e"><h2 id="h-e">Model updates</h2><div id="events"></div></section>
 </main>
@@ -211,6 +227,8 @@ footer{color:var(--text-muted);font-size:12px;padding:0 22px 24px}
 <dt>Live signals</dt><dd>The latest raw readings of the selected machine. Click a machine card to select it. A red tile means that signal alone already breaks the service level.</dd>
 <dt>Does today's data look like the training data?</dt><dd>The model learned from past recordings. If live data looks very different (called drift, measured with PSI), its predictions may become less reliable.</dd>
 <dt>Accuracy score (PR-AUC)</dt><dd>How well past warnings matched real incidents, from 0 to 1. Higher is better, and 1 is perfect.</dd>
+<dt>Service health</dt><dd>How the prediction service itself is doing: how fast it answers (p95 = 95% of answers are faster), how many requests it handles, how many fail, and what it costs to run. Tokens only apply to systems that use a large language model; this one does not.</dd>
+<dt>Business impact</dt><dd>What the warnings are worth: how many real incidents were warned before users were affected, how early, and how many false alarms that cost.</dd>
 <dt>Retrain</dt><dd>Teach the model again with newer data. A new model only replaces the old one if it proves better on a fair test.</dd>
 </dl></details>
 <footer>Group Chaudhry Pipeline Walay. Production AI and MLOps, Fall 2026. Live data from the prediction API; this page only reads.</footer>
@@ -321,6 +339,7 @@ function health(d){
  const bad=s.retrain_recommended,todo=el('div','todo '+(bad?'bad':'good'));todo.appendChild(icon(bad?'warn':'ok'));
  todo.appendChild(el('span','',bad?'Recommended action: retrain the model with newer data.':'No action needed: the model is healthy.'));mon.appendChild(todo);
  head.appendChild(kv('Live PR-AUC',s.pr_auc===null?'n/a':f(s.pr_auc,3)));head.appendChild(kv('PR-AUC at training',f(s.reference_pr_auc,3)));
+ if(s.accuracy){head.appendChild(kv('Alert precision',pct(s.accuracy.alert_precision)+'%'));head.appendChild(kv('Alert recall',pct(s.accuracy.alert_recall)+'%'))}
  head.appendChild(kv('Signals drifted',f(s.drift_share*100,0)+'%',s.drift_detected?'bad':'good'));mon.appendChild(head);
  mon.appendChild(el('div','q',"Does today's data look like the data the model learned from? "+(s.drift_detected?'No, it has changed.':'Yes, it matches.')+' A retrain is suggested when more than 30% of signals change.'));
  const sc=el('div','pscale');[['< 0.10','stable','--state-normal'],['0.10 to 0.25','drift warning','--state-elevated'],['> 0.25','critical drift','--state-breach']].forEach(([a,b,c])=>{const sp=el('span');const bb=el('b','',a+' ');bb.style.color=CSS(c);sp.appendChild(bb);sp.appendChild(document.createTextNode(b));sc.appendChild(sp)});mon.appendChild(sc);
@@ -345,13 +364,36 @@ function events(d){
  const wrap=el('div','logwrap'),t=el('table'),th=el('thead'),hr=el('tr');['Time','What happened'].forEach(x=>hr.appendChild(el('th','',x)));th.appendChild(hr);t.appendChild(th);
  const tb=el('tbody');d.events.slice().reverse().forEach(e=>{const r=el('tr');r.appendChild(el('td','mono',e.time));r.appendChild(el('td','',e.text));tb.appendChild(r)});t.appendChild(tb);wrap.appendChild(t);ev.appendChild(wrap)}
 
+function stat(label,value,unit,note,cls){const t=el('div','tile'+(cls?' '+cls:'')),l=el('div','l');l.appendChild(el('span','',label));t.appendChild(l);
+ const v=el('div','v');if(value===null||value===undefined)v.appendChild(el('span','na','n/a'));else{v.appendChild(document.createTextNode(value));if(unit)v.appendChild(el('small','',unit))}
+ t.appendChild(v);if(note)t.appendChild(el('div','n',note));return t}
+const pct=x=>x===null||x===undefined?null:(x*100).toFixed(x<0.01&&x>0?2:1);
+function dur(s){if(s<60)return s+' s';if(s<3600)return Math.floor(s/60)+' min';return (s/3600).toFixed(1)+' h'}
+function service(d){
+ const box=$('#service');box.replaceChildren();const v=d.service||{},lat=v.latency_ms,pr=v.process,c=v.cost||{};
+ box.appendChild(stat('Prediction latency (p95)',lat?lat.p95.toFixed(1):null,'ms',lat?'median '+lat.p50.toFixed(1)+' ms over the last '+lat.n+' predictions':'no predictions yet',lat&&lat.p95>250?'warn':''));
+ box.appendChild(stat('Throughput',v.predictions_per_min,'pred/min',(v.requests_per_min||0)+' requests/min in total, '+(v.predictions_total||0)+' predictions since start'));
+ const e5=v.error_rate_5xx;box.appendChild(stat('Server errors (5xx)',pct(e5),'%','rejected inputs (4xx): '+(pct(v.error_rate_4xx)||'0')+'% of the last '+(v.window_requests||0)+' requests',e5>0.01?'warn':e5===0?'good':''));
+ box.appendChild(stat('API resources',pr?pr.cpu_pct.toFixed(0):null,'% CPU',pr?Math.round(pr.rss_mb)+' MB memory, '+pr.threads+' threads, up '+dur(v.uptime_s):'process metrics unavailable'));
+ box.appendChild(stat('Inference cost (est.)',c.usd_per_million_predictions===null||c.usd_per_million_predictions===undefined?null:'$'+c.usd_per_million_predictions.toFixed(3),'per 1M pred.','CPU time at $'+(c.usd_per_vcpu_hour||0)+'/vCPU-hour; this session $'+(c.usd_so_far||0).toFixed(5)));
+ box.appendChild(stat('Tokens','Not applicable','','no large language model in this system, so no token usage or token cost','muted'))}
+function business(d){
+ const box=$('#business');box.replaceChildren();const s=d.monitor||{},b=s.business,a=s.accuracy,cf=d.confidence||{};
+ if(!s.available||!b){box.appendChild(stat('Incidents warned in time',null,'','appears after the first health check with known outcomes'));}
+ else{const r=b.incident_recall;
+  box.appendChild(stat('Incidents warned in time',b.n_warned+' of '+b.n_incidents,'',pct(r)+'% warned before users were affected',r>=0.8?'good':r<0.5?'warn':''));
+  box.appendChild(stat('Median warning time',b.median_lead_s===null?null:b.median_lead_s.toFixed(0),'s','how long before the incident the first warning came'));
+  box.appendChild(stat('False alarms',b.false_alarms_per_machine_hour===null?null:b.false_alarms_per_machine_hour.toFixed(1),'per machine-hour','the cost side: alerts with no incident following',b.false_alarms_per_machine_hour>60?'warn':''));
+  box.appendChild(stat('Alert precision',a?pct(a.alert_precision):null,'%','of alerts were followed by a real incident'))}
+ box.appendChild(stat('Confident predictions',cf.clear_share===null||cf.clear_share===undefined?null:pct(cf.clear_share),'%','clearly calm or clearly warning (not near the alert line), last '+(cf.n||0)+' predictions'))}
+
 function pick(d){if(!d||!d.machines.length)return null;const m=d.machines.find(x=>x.machine===sel);if(m)return m;
  const scored=d.machines.filter(x=>x.status!=='warming');const best=(scored.length?scored:d.machines).slice().sort((a,b)=>(b.level||0)-(a.level||0))[0];sel=best.machine;return best}
 function render(d){
  if(!d)return;const m=pick(d);
  const pm=$('#pModel');pm.textContent=d.model.name+' · '+d.model.dataset_id;pm.className='mono';
  const sm=d.model.smoothing||{};$('#knNote').textContent='Alert rule: '+sm.k+' of the last '+sm.n+' readings above the line'+(sm.cooldown?', hold '+sm.cooldown:'')+'. Horizon: '+d.model.horizon_ticks+' ticks.';
- hero(d);gauge(m,d);tiles(m);machines(d);chart(m);health(d);events(d)}
+ hero(d);gauge(m,d);tiles(m);machines(d);chart(m);service(d);business(d);health(d);events(d)}
 async function poll(){
  try{const r=await fetch('dashboard/data',{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
   d.machines.forEach(m=>{if(m.metrics&&Object.keys(m.metrics).length){const h=hist[m.machine]=hist[m.machine]||[];h.push(m.metrics);if(h.length>90)h.shift()}});

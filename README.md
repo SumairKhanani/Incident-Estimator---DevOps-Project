@@ -252,6 +252,23 @@ on the new test split, so it was promoted and hot-reloaded.
 - Retraining uses new data only (no replay of old data).
 - The GitHub workflow and Docker images were never executed here.
 
+### What the dashboard monitors
+
+| Requirement | Shown as | Source |
+|---|---|---|
+| Accuracy | live PR-AUC, alert precision / recall / FPR | monitor (predictions joined with outcomes) |
+| Confidence | share of predictions clearly calm or clearly warning (not near the alert line) | API, recent scores |
+| Latency | p50 / p95 prediction latency | API middleware (also Prometheus `iew_predict_latency_seconds`) |
+| Errors | 5xx and rejected-input (4xx) rate | API middleware (also `iew_http_requests_total`) |
+| Drift | PSI per metric, drifted share | monitor |
+| Infrastructure | each machine's CPU, memory, DB pool...; the API's own CPU, memory, threads, uptime | ingested metrics; `psutil` |
+| Business KPI | incidents warned in time, median warning time, false alarms per machine-hour | monitor |
+| Cost | inference cost per 1M predictions = measured latency (CPU-seconds, an upper bound) x `COST_PER_VCPU_HOUR` (default $0.04) | API |
+| Tokens | "not applicable": no LLM in this system | - |
+
+The 0-100 warning level puts probability scores (LightGBM) on the same log-odds scale as logistic regression, so the
+gauge, chart and confidence mean the same thing whichever model is the champion.
+
 ## Automated retraining and deployment
 
 `src/iew/mlops/autopilot.py` closes the loop with no human step. One cycle:

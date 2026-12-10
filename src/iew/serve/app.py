@@ -38,6 +38,7 @@ from ..data.features import build_features
 from ..models.bundle import IncidentModel
 from .dashboard import DASHBOARD_HTML, autopilot_summary, monitor_summary
 from .loading import load_model_from_env
+from .service_stats import ServiceStats
 from .smoothing import AlertSmoother, SmoothingConfig
 
 MAX_MACHINES = 5000
@@ -55,6 +56,20 @@ def warning_level(score: float, threshold: float, scale: float = 1.5) -> float:
     It is a squashed distance to the threshold, NOT a probability of an incident."""
     z = max(-30.0, min(30.0, (score - threshold) / scale))
     return round(100.0 / (1.0 + math.exp(-z)), 1)
+
+
+PROBABILITY_SCORERS = {"lightgbm"}  # scorers that output P(incident) in [0, 1] instead of log-odds
+
+
+def display_level(score: float, model: IncidentModel) -> float:
+    """``warning_level`` on a common scale: probability scores are mapped to log-odds first, so the
+    0-100 gauge means the same thing whichever model type is the champion."""
+    if model.name in PROBABILITY_SCORERS:
+        def logit(p: float) -> float:
+            p = min(max(p, 1e-6), 1 - 1e-6)
+            return math.log(p / (1 - p))
+        return warning_level(logit(score), logit(model.threshold))
+    return warning_level(score, model.threshold)
 
 
 class Tick(BaseModel):
@@ -122,7 +137,7 @@ class Predictor:
             machines = []
             for name, buf in self.buffers.items():
                 rec = list(self.recent.get(name, ()))
-                levels = [warning_level(r[0], self.model.threshold) for r in rec]
+                levels = [display_level(r[0], self.model) for r in rec]
                 alert = bool(rec[-1][1]) if rec else None
                 status = "warming" if not rec else "alert" if alert else "watch" if levels[-1] >= WATCH_LEVEL else "calm"
                 machines.append({"machine": name, "buffered": len(buf), "needed": self.needed,
@@ -131,8 +146,13 @@ class Predictor:
                                  "history": [r[0] for r in rec],
                                  "metrics": dict(zip(self.raw, buf[-1])) if buf else {}})
             events = list(self.events)
+            levels_all = [display_level(r[0], self.model) for name in self.recent for r in self.recent[name]]
         machines.sort(key=lambda m: (not m["alert"], m["machine"]))
-        return {"machines": machines[:48], "events": events}
+        # Confidence: how decisive recent predictions are. "Clear" = far from the alert line (level < 30 or > 70).
+        clear = sum(1 for lv in levels_all if lv < 30 or lv > 70)
+        confidence = {"n": len(levels_all), "clear_share": clear / len(levels_all) if levels_all else None,
+                      "mean_distance": float(sum(abs(lv - 50) for lv in levels_all) / len(levels_all)) if levels_all else None}
+        return {"machines": machines[:48], "events": events, "confidence": confidence}
 
     def features_for(self, history: list[list[float]]) -> pd.DataFrame:
         feats = build_features(pd.DataFrame(history, columns=self.raw), self.windows)
@@ -222,10 +242,13 @@ def create_app(model: IncidentModel | None = None, source: str = "injected", log
         yield
 
     app = FastAPI(title="Incident Early-Warning API", version="0.1.0", lifespan=lifespan)
+    stats = ServiceStats()
 
     @app.middleware("http")
     async def count_requests(request: Request, call_next):
+        t0 = time.perf_counter()
         response = await call_next(request)
+        stats.record(request.url.path, response.status_code, time.perf_counter() - t0)
         path = request.url.path if request.url.path in {"/ingest", "/predict/batch", "/model", "/health", "/metrics", "/dashboard", "/dashboard/data"} else "other"
         m_http.labels(path=path, status=str(response.status_code)).inc()
         return response
@@ -301,7 +324,8 @@ def create_app(model: IncidentModel | None = None, source: str = "injected", log
     @app.get("/dashboard/data")
     def dashboard_data() -> dict:
         p = predictor()
-        return {"model": model_info(), "monitor": monitor_summary(), "autopilot": autopilot_summary(), **p.snapshot()}
+        return {"model": model_info(), "monitor": monitor_summary(), "autopilot": autopilot_summary(),
+                "service": stats.snapshot(), **p.snapshot()}
 
     @app.get("/metrics")
     def metrics() -> Response:

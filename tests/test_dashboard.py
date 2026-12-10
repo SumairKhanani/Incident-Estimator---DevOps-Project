@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from test_serve import _tick, raw_machine, trained  # noqa: F401  (fixtures)
 
-from iew.serve.app import WATCH_LEVEL, create_app, warning_level
+from iew.serve.app import PROBABILITY_SCORERS, WATCH_LEVEL, create_app, display_level, warning_level
 from iew.serve.dashboard import monitor_summary
 
 
@@ -112,9 +112,18 @@ def test_status_calm_watch_alert_warming(client, raw_machine):
         for _, row in raw_machine.head(31).iterrows():
             client.post("/ingest", json={"machine": name, "metrics": _tick(row, raw)})
     client.post("/ingest", json={"machine": "new", "metrics": _tick(raw_machine.iloc[0], raw)})
-    predictor.recent["calm"][-1] = (thr - 10, False)
-    predictor.recent["watch"][-1] = (thr - 0.9, False)  # just under the alert line
-    predictor.recent["alert"][-1] = (thr + 5, True)
+    model = predictor.model
+
+    def score_for(level):  # the score that displays at a given 0-100 level, on this model's own scale
+        lo, hi = (0.0, 1.0) if model.name in PROBABILITY_SCORERS else (thr - 100, thr + 100)
+        for _ in range(100):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if display_level(mid, model) < level else (lo, mid)
+        return lo
+
+    predictor.recent["calm"][-1] = (score_for(5), False)
+    predictor.recent["watch"][-1] = (score_for(40), False)  # just under the alert line
+    predictor.recent["alert"][-1] = (score_for(90), True)
     by = {m["machine"]: m for m in client.get("/dashboard/data").json()["machines"]}
     assert by["calm"]["status"] == "calm" and by["calm"]["level"] < WATCH_LEVEL
     assert by["watch"]["status"] == "watch" and WATCH_LEVEL <= by["watch"]["level"] < 50
@@ -137,3 +146,56 @@ def test_page_script_parses(client, tmp_path):
     script.write_text(re.search(r"<script>(.*)</script>", client.get("/dashboard").text, re.S).group(1))
     res = subprocess.run([node, "--check", str(script)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_service_health_latency_errors_cost_and_confidence(client, raw_machine):
+    raw = client.get("/model").json()["raw_metrics"]
+    for _, row in raw_machine.head(70).iterrows():
+        client.post("/ingest", json={"machine": "a", "metrics": _tick(row, raw)})
+    client.post("/ingest", json={"machine": "a", "metrics": {}})  # rejected input -> 422
+    d = client.get("/dashboard/data").json()
+    s = d["service"]
+    assert s["predictions_total"] == 70 and s["predictions_per_min"] >= 70
+    assert 0 < s["latency_ms"]["p50"] <= s["latency_ms"]["p95"] and s["latency_ms"]["n"] == 70
+    assert s["error_rate_5xx"] == 0 and s["error_rate_4xx"] > 0
+    assert s["cost"]["usd_per_million_predictions"] > 0 and s["process"]["rss_mb"] > 0
+    c = d["confidence"]
+    warmup = client.get("/model").json()["warmup_ticks"]
+    assert c["n"] == 70 - warmup + 1 and 0 <= c["clear_share"] <= 1  # one score per tick once warmed up
+
+
+def test_monitor_summary_exposes_business_kpis_without_nan(tmp_path):
+    report = {
+        "created_utc": "2026-12-01T00:00:00+00:00", "model": {"name": "logistic", "dataset_id": "abc"},
+        "reference_pr_auc": 0.67, "n_predictions": 100,
+        "drift": {"drift_share": 0.0, "drifted_metrics": [], "metrics": {}},
+        "performance": {"insufficient_data": False, "pr_auc": 0.7, "alert_precision": 0.5, "alert_recall": 0.8,
+                        "alert_false_positive_rate": 0.1, "roc_auc": 0.9, "positive_rate": 0.2,
+                        "n_incidents": 10, "n_warned": 9, "incident_recall": 0.9, "median_lead_s": float("nan"),
+                        "false_alarms_per_machine_hour": 3.0},
+        "decision": {"drift_detected": False, "performance_judged": True, "retrain_recommended": False, "reasons": []},
+    }
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps(report))
+    s = monitor_summary(str(p))
+    assert s["business"]["n_warned"] == 9 and s["business"]["median_lead_s"] is None  # NaN -> None
+    assert s["accuracy"]["alert_precision"] == 0.5
+    json.dumps(s, allow_nan=False)
+
+
+def test_page_has_every_monitoring_area(client):
+    html = client.get("/dashboard").text
+    for phrase in ("Service health", "Business impact", "Prediction latency", "Server errors", "Inference cost",
+                   "Tokens", "Confident predictions", "Incidents warned in time", "Signals drifted"):
+        assert phrase in html
+
+
+def test_probability_scores_use_the_same_display_scale():
+    from types import SimpleNamespace
+
+    from iew.serve.app import display_level
+    lgbm = SimpleNamespace(name="lightgbm", threshold=0.4)
+    assert display_level(0.4, lgbm) == 50.0  # at the threshold
+    assert display_level(0.02, lgbm) < 20 and display_level(0.95, lgbm) > 80  # spread out, not squashed near 50
+    logistic = SimpleNamespace(name="logistic", threshold=-0.77)
+    assert display_level(-0.77, logistic) == 50.0 and display_level(5.0, logistic) == warning_level(5.0, -0.77)
